@@ -17,8 +17,8 @@ let package = Package(
   targets: [
     .binaryTarget(
       name: "Nuke",
-      url: "https://github.com/exception7601/Nuke/releases/download/13.0.5/nuke-4a3dd00de49cb253.zip",
-      checksum: "b98591726f6e2acd4abbdb06e031badcdd34232e2c2c115e594f8593188816d6"
+      url: "https://github.com/exception7601/Nuke/releases/download/14.0.1/nuke-5cc9c4bc99d57b54.zip",
+      checksum: "f91245502de8b6c2826a935c3e49eed1e3e739ff737d86907d2f419ec7d60421"
     )
   ]
 )
