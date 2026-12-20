@@ -1,0 +1,650 @@
+diff --git a/Sources/Nuke/Caching/Cache.swift b/Sources/Nuke/Caching/Cache.swift
+index 04a6f00c..2a32953d 100644
+--- a/Sources/Nuke/Caching/Cache.swift
++++ b/Sources/Nuke/Caching/Cache.swift
+@@ -73,7 +73,7 @@ final class Cache<Key: Hashable & Sendable, Value: Sendable>: @unchecked Sendabl
+     @exclusivity(unchecked) private var _totalCost = 0
+     @exclusivity(unchecked) private var map = [Key: LinkedList<Entry>.Node]()
+     private let list = LinkedList<Entry>()
+-    private let lock = OSAllocatedUnfairLock()
++    private let lock = CompatibilityLock()
+     private let memoryPressure: DispatchSourceMemoryPressure
+     private var notificationObserver: AnyObject?
+ 
+diff --git a/Sources/Nuke/Caching/DataCache.swift b/Sources/Nuke/Caching/DataCache.swift
+index 1d8a0889..823c58ec 100644
+--- a/Sources/Nuke/Caching/DataCache.swift
++++ b/Sources/Nuke/Caching/DataCache.swift
+@@ -119,7 +119,7 @@ public final class DataCache: DataCaching, Sendable {
+     public typealias FilenameGenerator = @Sendable (_ key: String) -> String?
+ 
+     /// All of the mutable state, guarded by a single lock.
+-    private let state = OSAllocatedUnfairLock(initialState: State())
++    private let state = CompatibilityLock(initialState: State())
+ 
+     private let filenameGenerator: FilenameGenerator
+     private let onSweepCompleted: (@Sendable () -> Void)?
+@@ -180,7 +180,14 @@ public final class DataCache: DataCaching, Sendable {
+     /// - parameter filenameGenerator: Generates a filename for the given URL.
+     /// The default implementation generates a filename using SHA1 hash function.
+     public convenience init(name: String, filenameGenerator: @escaping FilenameGenerator = DataCache.filename(for:)) throws {
+-        try self.init(path: URL.cachesDirectory.appendingPathComponent(name, isDirectory: true), filenameGenerator: filenameGenerator)
++        if #available(iOS 16, macOS 13, tvOS 16, watchOS 9, *) {
++            try self.init(path: URL.cachesDirectory.appendingPathComponent(name, isDirectory: true), filenameGenerator: filenameGenerator)
++        } else {
++            let directory = try FileManager.default.url(
++                for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true
++            )
++            try self.init(path: directory.appendingPathComponent(name, isDirectory: true), filenameGenerator: filenameGenerator)
++        }
+     }
+ 
+     /// Creates a cache instance with a given path.
+@@ -199,7 +206,14 @@ public final class DataCache: DataCaching, Sendable {
+         isSweepEnabled: Bool = true,
+         onSweepCompleted: @escaping @Sendable () -> Void
+     ) throws {
+-        try self.init(path: URL.cachesDirectory.appendingPathComponent(name, isDirectory: true), filenameGenerator: filenameGenerator, sweepDelay: sweepDelay, sweepInterval: sweepInterval, isSweepEnabled: isSweepEnabled, onSweepCompleted: onSweepCompleted)
++        if #available(iOS 16, macOS 13, tvOS 16, watchOS 9, *) {
++            try self.init(path: URL.cachesDirectory.appendingPathComponent(name, isDirectory: true), filenameGenerator: filenameGenerator, sweepDelay: sweepDelay, sweepInterval: sweepInterval, isSweepEnabled: isSweepEnabled, onSweepCompleted: onSweepCompleted)
++        } else {
++            let directory = try FileManager.default.url(
++                for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true
++            )
++            try self.init(path: directory.appendingPathComponent(name, isDirectory: true), filenameGenerator: filenameGenerator, sweepDelay: sweepDelay, sweepInterval: sweepInterval, isSweepEnabled: isSweepEnabled, onSweepCompleted: onSweepCompleted)
++        }
+     }
+ 
+     private init(
+diff --git a/Sources/Nuke/Decoding/AnimatedImageFormat.swift b/Sources/Nuke/Decoding/AnimatedImageFormat.swift
+index b93d1284..06c667e7 100644
+--- a/Sources/Nuke/Decoding/AnimatedImageFormat.swift
++++ b/Sources/Nuke/Decoding/AnimatedImageFormat.swift
+@@ -27,19 +27,26 @@ enum AnimatedImageFormat: CaseIterable {
+     ///
+     /// - parameter properties: The container properties of the image source.
+     init?(properties: [CFString: Any]) {
+-        guard let format = AnimatedImageFormat.allCases.first(where: { properties[$0.dictionaryKey] != nil }) else {
++        guard let format = AnimatedImageFormat.allCases.first(where: { format in
++            guard let key = format.dictionaryKey else { return false }
++            return properties[key] != nil
++        }) else {
+             return nil
+         }
+         self = format
+     }
+ 
+-    var dictionaryKey: CFString {
++    var dictionaryKey: CFString? {
+         switch self {
+-        case .gif: kCGImagePropertyGIFDictionary
+-        case .png: kCGImagePropertyPNGDictionary
+-        case .webp: kCGImagePropertyWebPDictionary
+-        case .heics: kCGImagePropertyHEICSDictionary
+-        case .avis: kCGImagePropertyAVISDictionary
++        case .gif: return kCGImagePropertyGIFDictionary
++        case .png: return kCGImagePropertyPNGDictionary
++        case .webp: return kCGImagePropertyWebPDictionary
++        case .heics: return kCGImagePropertyHEICSDictionary
++        case .avis:
++            if #available(iOS 16, macOS 13, tvOS 16, watchOS 9, *) {
++                return kCGImagePropertyAVISDictionary
++            }
++            return nil
+         }
+     }
+ 
+@@ -72,7 +79,7 @@ enum AnimatedImageFormat: CaseIterable {
+     ///
+     /// - parameter properties: The container properties of the image source.
+     func loopCount(in properties: [CFString: Any]) -> Int {
+-        guard let container = properties[dictionaryKey] as? [CFString: Any] else {
++        guard let key = dictionaryKey, let container = properties[key] as? [CFString: Any] else {
+             return defaultLoopCount
+         }
+         return container[Self.loopCountKey] as? Int ?? defaultLoopCount
+@@ -89,9 +96,10 @@ enum AnimatedImageFormat: CaseIterable {
+     }
+ 
+     private func properties(in source: CGImageSource, at index: Int) -> [CFString: Any]? {
+-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] else {
++        guard let key = dictionaryKey,
++              let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] else {
+             return nil
+         }
+-        return properties[dictionaryKey] as? [CFString: Any]
++        return properties[key] as? [CFString: Any]
+     }
+ }
+diff --git a/Sources/Nuke/Decoding/ImageDecoderRegistry.swift b/Sources/Nuke/Decoding/ImageDecoderRegistry.swift
+index fd450806..35ffaed7 100644
+--- a/Sources/Nuke/Decoding/ImageDecoderRegistry.swift
++++ b/Sources/Nuke/Decoding/ImageDecoderRegistry.swift
+@@ -10,7 +10,7 @@ public final class ImageDecoderRegistry: Sendable {
+     /// A shared registry.
+     public static let shared = ImageDecoderRegistry()
+ 
+-    private let state = OSAllocatedUnfairLock(initialState: State())
++    private let state = CompatibilityLock(initialState: State())
+ 
+     private struct State {
+         var registrations: [Registration] = []
+diff --git a/Sources/Nuke/Diagnostics/DiagnosticsRecorder.swift b/Sources/Nuke/Diagnostics/DiagnosticsRecorder.swift
+index 55f781dd..dd9de375 100644
+--- a/Sources/Nuke/Diagnostics/DiagnosticsRecorder.swift
++++ b/Sources/Nuke/Diagnostics/DiagnosticsRecorder.swift
+@@ -21,9 +21,9 @@ extension ImagePipeline.Diagnostics {
+     final class Recorder {
+         nonisolated let pipelineID: UUID
+ 
+-        nonisolated private let anchorInstant = ContinuousClock.now
++        nonisolated private let anchorInstant = DiagnosticsInstant.now(if: true)
+         nonisolated private let anchorTime = Date().timeIntervalSince1970
+-        nonisolated private let _isEnabled = OSAllocatedUnfairLock(initialState: true)
++        nonisolated private let _isEnabled = CompatibilityLock(initialState: true)
+ 
+         /// `nil` if the pipeline sends no signposts.
+         private let signposter: OSSignposter?
+@@ -47,11 +47,14 @@ extension ImagePipeline.Diagnostics {
+         }
+ 
+         /// Now, in seconds since 1970.
+-        nonisolated var now: TimeInterval { time(.now) }
++        nonisolated var now: TimeInterval { time(DiagnosticsInstant.now(if: true)) }
+ 
+         /// Seconds since 1970.
+-        nonisolated func time(_ instant: ContinuousClock.Instant) -> TimeInterval {
+-            anchorTime + (instant - anchorInstant).timeInterval
++        nonisolated func time(_ instant: DiagnosticsInstant?) -> TimeInterval {
++            guard let instant, let anchorInstant, let elapsed = instant.duration(since: anchorInstant) else {
++                return anchorTime
++            }
++            return anchorTime + elapsed
+         }
+ 
+         /// Starts recording a task, or returns `nil` if the runtime switch is
+@@ -364,7 +367,7 @@ extension ImagePipeline.Diagnostics {
+         }
+ 
+         /// Records a stage that ran synchronously, from `start` to now.
+-        func recordStage(_ kind: Stage.Kind, from start: ContinuousClock.Instant, _ update: (inout Stage) -> Void = { _ in }) {
++        func recordStage(_ kind: Stage.Kind, from start: DiagnosticsInstant, _ update: (inout Stage) -> Void = { _ in }) {
+             var stage = Stage(kind: kind, queuedAt: nil, startedAt: recorder.time(start))
+             update(&stage)
+             stage.end(at: recorder.now)
+diff --git a/Sources/Nuke/Diagnostics/DiagnosticsSummaries.swift b/Sources/Nuke/Diagnostics/DiagnosticsSummaries.swift
+index 31df359e..88648551 100644
+--- a/Sources/Nuke/Diagnostics/DiagnosticsSummaries.swift
++++ b/Sources/Nuke/Diagnostics/DiagnosticsSummaries.swift
+@@ -229,6 +229,7 @@ extension TaskPriority {
+     }
+ }
+ 
++@available(iOS 16, macOS 13, tvOS 16, watchOS 9, *)
+ extension Duration {
+     var timeInterval: TimeInterval {
+         let (seconds, attoseconds) = components
+diff --git a/Sources/Nuke/Diagnostics/ImagePipeline+Snapshot.swift b/Sources/Nuke/Diagnostics/ImagePipeline+Snapshot.swift
+index 19865091..4ccd033d 100644
+--- a/Sources/Nuke/Diagnostics/ImagePipeline+Snapshot.swift
++++ b/Sources/Nuke/Diagnostics/ImagePipeline+Snapshot.swift
+@@ -139,7 +139,7 @@ extension ImagePipeline.Diagnostics: CustomDebugStringConvertible {
+     /// is stopped on the actor itself, which is the case that times out.
+     public var debugDescription: String {
+         let semaphore = DispatchSemaphore(value: 0)
+-        let description = OSAllocatedUnfairLock<String?>(initialState: nil)
++        let description = CompatibilityLock<String?>(initialState: nil)
+         Task { @ImagePipelineActor [pipeline] in
+             let value = pipeline.makeSnapshot().description
+             description.withLock { $0 = value }
+diff --git a/Sources/Nuke/Encoding/ImageEncoders+ImageIO.swift b/Sources/Nuke/Encoding/ImageEncoders+ImageIO.swift
+index a17da827..6205c93b 100644
+--- a/Sources/Nuke/Encoding/ImageEncoders+ImageIO.swift
++++ b/Sources/Nuke/Encoding/ImageEncoders+ImageIO.swift
+@@ -31,7 +31,7 @@ extension ImageEncoders {
+             self.compressionRatio = compressionRatio
+         }
+ 
+-        private static let availability = OSAllocatedUnfairLock<[AssetType: Bool]>(initialState: [:])
++        private static let availability = CompatibilityLock<[AssetType: Bool]>(initialState: [:])
+ 
+         /// Returns `true` if the encoding is available for the given format on
+         /// the current hardware. Some of the most recent formats might not be
+diff --git a/Sources/Nuke/ImageTask.swift b/Sources/Nuke/ImageTask.swift
+index ee377ca9..2d9eb170 100644
+--- a/Sources/Nuke/ImageTask.swift
++++ b/Sources/Nuke/ImageTask.swift
+@@ -249,7 +249,7 @@ public final class ImageTask: Hashable, Identifiable, CustomStringConvertible, S
+         case finished(Result<ImageResponse, ImagePipeline.Error>)
+     }
+ 
+-    private let _status: OSAllocatedUnfairLock<Status>
++    private let _status: CompatibilityLock<Status>
+     private let isDataTask: Bool
+     let _kind: Metrics.Kind
+     /// The time the task was created, in seconds since 1970 on the clock of
+@@ -272,7 +272,7 @@ public final class ImageTask: Hashable, Identifiable, CustomStringConvertible, S
+     init(taskID: UInt64, request: ImageRequest, isDataTask: Bool, isPrefetch: Bool = false, pipeline: ImagePipeline, onEvent: (@Sendable (Event, ImageTask) -> Void)?, createdAt: TimeInterval? = nil) {
+         self.taskID = taskID
+         self.request = request
+-        self._status = OSAllocatedUnfairLock(initialState: Status(priority: request.priority))
++        self._status = CompatibilityLock(initialState: Status(priority: request.priority))
+         self.isDataTask = isDataTask
+         self._kind = isPrefetch ? .prefetch : isDataTask ? .data : .image
+         self._createdAt = createdAt
+diff --git a/Sources/Nuke/Internal/Graphics.swift b/Sources/Nuke/Internal/Graphics.swift
+index bfa7794e..a24e4904 100644
+--- a/Sources/Nuke/Internal/Graphics.swift
++++ b/Sources/Nuke/Internal/Graphics.swift
+@@ -635,7 +635,7 @@ enum Screen {
+         return scale
+     }
+ 
+-    private static let lastKnownScale = OSAllocatedUnfairLock<CGFloat>(initialState: 1)
++    private static let lastKnownScale = CompatibilityLock<CGFloat>(initialState: 1)
+ #elseif os(watchOS)
+     /// Returns the current screen scale. Never returns `0`.
+     ///
+diff --git a/Sources/Nuke/Loading/DataLoader.swift b/Sources/Nuke/Loading/DataLoader.swift
+index cd4926ab..cc4eb1dd 100644
+--- a/Sources/Nuke/Loading/DataLoader.swift
++++ b/Sources/Nuke/Loading/DataLoader.swift
+@@ -21,7 +21,7 @@ public final class DataLoader: DataLoading, Sendable {
+         set { _prefersIncrementalDelivery.withLock { $0 = newValue } }
+     }
+ 
+-    private let _prefersIncrementalDelivery = OSAllocatedUnfairLock(initialState: false)
++    private let _prefersIncrementalDelivery = CompatibilityLock(initialState: false)
+ 
+     /// The delegate that gets called for the callbacks handled by the data loader.
+     /// You can use it for observing the session events and modifying some of the
+@@ -209,7 +209,7 @@ private final class _DataLoader: NSObject, URLSessionDataDelegate, Sendable {
+         set { _delegate.withLockUnchecked { $0 = newValue } }
+     }
+ 
+-    private let _delegate = OSAllocatedUnfairLock<URLSessionDelegate?>(uncheckedState: nil)
++    private let _delegate = CompatibilityLock<URLSessionDelegate?>(uncheckedState: nil)
+ 
+     init(validate: @Sendable @escaping (URLResponse) -> Swift.Error?) {
+         self.validate = validate
+@@ -233,6 +233,7 @@ private final class _DataLoader: NSObject, URLSessionDataDelegate, Sendable {
+ 
+     // MARK: URLSessionDelegate
+ 
++    @available(iOS 16, macOS 13, tvOS 16, watchOS 9, *)
+     func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+         (delegate as? URLSessionTaskDelegate)?.urlSession?(session, didCreateTask: task)
+     }
+diff --git a/Sources/Nuke/Pipeline/ImagePipeline.swift b/Sources/Nuke/Pipeline/ImagePipeline.swift
+index d2eab0cd..bac6d15a 100644
+--- a/Sources/Nuke/Pipeline/ImagePipeline.swift
++++ b/Sources/Nuke/Pipeline/ImagePipeline.swift
+@@ -34,7 +34,7 @@ public final class ImagePipeline: Sendable {
+         set { _shared.withLock { $0 = newValue } }
+     }
+ 
+-    nonisolated private static let _shared = OSAllocatedUnfairLock(initialState: ImagePipeline(configuration: .withURLCache))
++    nonisolated private static let _shared = CompatibilityLock(initialState: ImagePipeline(configuration: .withURLCache))
+ 
+     /// The pipeline configuration.
+     nonisolated public let configuration: Configuration
+@@ -60,7 +60,7 @@ public final class ImagePipeline: Sendable {
+             return value
+         }
+     }
+-    nonisolated private let _nextTaskID = OSAllocatedUnfairLock<UInt64>(initialState: 0)
++    nonisolated private let _nextTaskID = CompatibilityLock<UInt64>(initialState: 0)
+ 
+     /// Records the diagnostics. `nil` unless
+     /// ``Configuration-swift.struct/isDiagnosticsEnabled`` or
+@@ -103,7 +103,11 @@ public final class ImagePipeline: Sendable {
+         self.tasksFetchOriginalImage = TaskPool(isCoalescingEnabled)
+         self.tasksFetchOriginalData = TaskPool(isCoalescingEnabled)
+         let isRecording = configuration.isDiagnosticsEnabled || configuration.isDiagnosticsLoggingEnabled
+-        self.recorder = isRecording ? Diagnostics.Recorder(pipelineID: id, signpostLog: configuration.signpostLog, isLoggingEnabled: configuration.isDiagnosticsLoggingEnabled) : nil
++        if #available(iOS 16, macOS 13, tvOS 16, watchOS 9, *), isRecording {
++            self.recorder = Diagnostics.Recorder(pipelineID: id, signpostLog: configuration.signpostLog, isLoggingEnabled: configuration.isDiagnosticsLoggingEnabled)
++        } else {
++            self.recorder = nil
++        }
+ 
+         Task { @ImagePipelineActor in ResumableDataStorage.shared.register(id) }
+     }
+diff --git a/Sources/Nuke/Pipeline/TaskQueue.swift b/Sources/Nuke/Pipeline/TaskQueue.swift
+index 67865963..79b1efba 100644
+--- a/Sources/Nuke/Pipeline/TaskQueue.swift
++++ b/Sources/Nuke/Pipeline/TaskQueue.swift
+@@ -79,8 +79,8 @@ public final class TaskQueue: Sendable {
+         var reservedTaskCount: Int
+     }
+ 
+-    nonisolated private let _limits: OSAllocatedUnfairLock<Limits>
+-    nonisolated private let _isSuspended = OSAllocatedUnfairLock(initialState: false)
++    nonisolated private let _limits: CompatibilityLock<Limits>
++    nonisolated private let _isSuspended = CompatibilityLock(initialState: false)
+ 
+     /// Events emitted by the queue for observation (testing only).
+     enum Event {
+@@ -95,7 +95,7 @@ public final class TaskQueue: Sendable {
+ 
+     /// Initializes the queue.
+     nonisolated public init(maxConcurrentTaskCount: Int = ProcessInfo.processInfo.processorCount) {
+-        self._limits = OSAllocatedUnfairLock(initialState: Limits(maxConcurrentTaskCount: maxConcurrentTaskCount, reservedTaskCount: 0))
++        self._limits = CompatibilityLock(initialState: Limits(maxConcurrentTaskCount: maxConcurrentTaskCount, reservedTaskCount: 0))
+     }
+ 
+     /// Initializes the queue.
+@@ -105,7 +105,7 @@ public final class TaskQueue: Sendable {
+     ///   - reservedTaskCount: The number of slots that the work with a priority
+     ///     lower than `.normal` can't take. See ``reservedTaskCount``.
+     nonisolated public init(maxConcurrentTaskCount: Int, reservedTaskCount: Int) {
+-        self._limits = OSAllocatedUnfairLock(initialState: Limits(maxConcurrentTaskCount: maxConcurrentTaskCount, reservedTaskCount: reservedTaskCount))
++        self._limits = CompatibilityLock(initialState: Limits(maxConcurrentTaskCount: maxConcurrentTaskCount, reservedTaskCount: reservedTaskCount))
+     }
+ 
+     /// Adds work to the queue. The closure runs `@ImagePipelineActor`. The
+diff --git a/Sources/Nuke/Prefetching/ImagePrefetcher.swift b/Sources/Nuke/Prefetching/ImagePrefetcher.swift
+index 8bdffe2f..ebd4778c 100644
+--- a/Sources/Nuke/Prefetching/ImagePrefetcher.swift
++++ b/Sources/Nuke/Prefetching/ImagePrefetcher.swift
+@@ -43,7 +43,7 @@ public final class ImagePrefetcher: Sendable {
+             }
+         }
+     }
+-    nonisolated private let _priority = OSAllocatedUnfairLock(initialState: ImageRequest.Priority.low)
++    nonisolated private let _priority = CompatibilityLock(initialState: ImageRequest.Priority.low)
+ 
+     /// Prefetching destination.
+     @frozen public enum Destination: Sendable {
+@@ -72,7 +72,7 @@ public final class ImagePrefetcher: Sendable {
+         get { _didComplete.withLock { $0 } }
+         set { _didComplete.withLock { $0 = newValue } }
+     }
+-    nonisolated private let _didComplete = OSAllocatedUnfairLock<(@MainActor @Sendable () -> Void)?>(initialState: nil)
++    nonisolated private let _didComplete = CompatibilityLock<(@MainActor @Sendable () -> Void)?>(initialState: nil)
+ 
+     private let pipeline: ImagePipeline
+     private let destination: Destination
+diff --git a/Sources/Nuke/Processing/ImageProcessors+CoreImage.swift b/Sources/Nuke/Processing/ImageProcessors+CoreImage.swift
+index 1099e7a3..fee66cf2 100644
+--- a/Sources/Nuke/Processing/ImageProcessors+CoreImage.swift
++++ b/Sources/Nuke/Processing/ImageProcessors+CoreImage.swift
+@@ -99,7 +99,7 @@ extension ImageProcessors {
+             set { _context.withLock { $0 = newValue } }
+         }
+ 
+-        private static let _context = OSAllocatedUnfairLock(initialState: CIContext(options: [.priorityRequestLow: true]))
++        private static let _context = CompatibilityLock(initialState: CIContext(options: [.priorityRequestLow: true]))
+ 
+         static func applyFilter(named name: String, parameters: [String: any Sendable] = [:], to image: PlatformImage) throws -> PlatformImage {
+             guard let filter = CIFilter(name: name, parameters: parameters) else {
+diff --git a/Sources/Nuke/Tasks/AsyncPipelineTask.swift b/Sources/Nuke/Tasks/AsyncPipelineTask.swift
+index d8641a1c..58801015 100644
+--- a/Sources/Nuke/Tasks/AsyncPipelineTask.swift
++++ b/Sources/Nuke/Tasks/AsyncPipelineTask.swift
+@@ -54,7 +54,7 @@ extension AsyncPipelineTask {
+             let stage = diagnostics?.beginStage(.decode, queued: true)
+             operation = pipeline.configuration.imageDecodingQueue.add(priority: priority) { [weak self] in
+                 self?.diagnostics?.startStage(stage)
+-                let start: ContinuousClock.Instant? = stage != nil ? .now : nil
++                let start = DiagnosticsInstant.now(if: stage != nil)
+                 let result: Result<ImageResponse, ImagePipeline.Error>
+                 do {
+                     result = .success(try await decoder.decode(context))
+@@ -62,7 +62,7 @@ extension AsyncPipelineTask {
+                     result = .failure(.decodingFailed(decoder: decoder, context: context, error: error))
+                 }
+                 self?.operation = nil
+-                self?.diagnostics?.endDecodeStage(stage, result: result, decoder: decoder, context: context, workDuration: start.map { (ContinuousClock.now - $0).timeInterval })
++                self?.diagnostics?.endDecodeStage(stage, result: result, decoder: decoder, context: context, workDuration: start?.elapsed())
+                 completion(result)
+             }
+             return
+@@ -70,10 +70,10 @@ extension AsyncPipelineTask {
+ 
+         let isRecording = diagnostics != nil
+         @Sendable func decode() -> (Result<ImageResponse, ImagePipeline.Error>, TimeInterval?) {
+-            let start: ContinuousClock.Instant? = isRecording ? .now : nil
++            let start = DiagnosticsInstant.now(if: isRecording)
+             let result: Result<ImageResponse, ImagePipeline.Error> = Result { try decoder.decode(context) }
+                 .mapError { .decodingFailed(decoder: decoder, context: context, error: $0) }
+-            return (result, start.map { (ContinuousClock.now - $0).timeInterval })
++            return (result, start?.elapsed())
+         }
+         let stage = diagnostics?.beginStage(.decode, queued: true)
+         operation = pipeline.configuration.imageDecodingQueue.add(priority: priority) { [weak self] in
+diff --git a/Sources/Nuke/Tasks/TaskLoadImage.swift b/Sources/Nuke/Tasks/TaskLoadImage.swift
+index eccb937a..eaf3f819 100644
+--- a/Sources/Nuke/Tasks/TaskLoadImage.swift
++++ b/Sources/Nuke/Tasks/TaskLoadImage.swift
+@@ -83,7 +83,7 @@ final class TaskLoadImage: AsyncPipelineTask<ImageResponse> {
+             guard let self else { return }
+             self.diagnostics?.startStage(stage)
+             let (result, workDuration) = await performInBackground { () -> (Result<ImageResponse, ImagePipeline.Error>, TimeInterval?) in
+-                let start: ContinuousClock.Instant? = isRecording ? .now : nil
++                let start = DiagnosticsInstant.now(if: isRecording)
+                 let result = Result {
+                     var response = response
+                     response.container = try processor.process(response.container, context: context)
+@@ -91,7 +91,7 @@ final class TaskLoadImage: AsyncPipelineTask<ImageResponse> {
+                 }.mapError { error in
+                     ImagePipeline.Error.processingFailed(processor: processor, context: context, error: error)
+                 }
+-                return (result, start.map { (ContinuousClock.now - $0).timeInterval })
++                return (result, start?.elapsed())
+             }
+             self.operation = nil
+             self.diagnostics?.endStage(stage) {
+@@ -135,9 +135,9 @@ final class TaskLoadImage: AsyncPipelineTask<ImageResponse> {
+             guard let self else { return }
+             self.diagnostics?.startStage(stage)
+             let (response, workDuration) = await performInBackground { () -> (ImageResponse, TimeInterval?) in
+-                let start: ContinuousClock.Instant? = isRecording ? .now : nil
++                let start = DiagnosticsInstant.now(if: isRecording)
+                 let response = self.pipeline.delegate.decompress(response: response, request: self.request, pipeline: self.pipeline)
+-                return (response, start.map { (ContinuousClock.now - $0).timeInterval })
++                return (response, start?.elapsed())
+             }
+             self.operation = nil
+             self.diagnostics?.endStage(stage) {
+@@ -167,7 +167,7 @@ final class TaskLoadImage: AsyncPipelineTask<ImageResponse> {
+         guard hasDirectSubscribers else {
+             return
+         }
+-        let start: ContinuousClock.Instant? = diagnostics != nil ? .now : nil
++        let start = DiagnosticsInstant.now(if: diagnostics != nil)
+         if pipeline.cache.storeCachedImageInMemoryCache(response.container, for: request), let start {
+             diagnostics?.recordStage(.memoryStore, from: start) {
+                 $0.cacheKey = pipeline.cache.makeImageCacheKeyDigest(for: request)
+diff --git a/Sources/Nuke/Diagnostics/DiagnosticsInstant.swift b/Sources/Nuke/Diagnostics/DiagnosticsInstant.swift
+new file mode 100644
+index 00000000..d8d1d59a
+--- /dev/null
++++ b/Sources/Nuke/Diagnostics/DiagnosticsInstant.swift
+@@ -0,0 +1,31 @@
++import Foundation
++
++/// Wraps an iOS 16 clock instant without requiring that API on older systems.
++nonisolated struct DiagnosticsInstant: Sendable {
++  private let value: any Sendable
++
++  private init(_ value: any Sendable) {
++    self.value = value
++  }
++
++  static func now(if enabled: Bool) -> DiagnosticsInstant? {
++    guard enabled else { return nil }
++    if #available(iOS 16, macOS 13, tvOS 16, watchOS 9, *) {
++      return DiagnosticsInstant(ContinuousClock.now)
++    }
++    return nil
++  }
++
++  func duration(since earlier: DiagnosticsInstant) -> TimeInterval? {
++    if #available(iOS 16, macOS 13, tvOS 16, watchOS 9, *),
++      let end = value as? ContinuousClock.Instant,
++      let start = earlier.value as? ContinuousClock.Instant {
++      return (end - start).timeInterval
++    }
++    return nil
++  }
++
++  func elapsed() -> TimeInterval? {
++    DiagnosticsInstant.now(if: true)?.duration(since: self)
++  }
++}
+diff --git a/Sources/Nuke/Internal/CompatibilityLock.swift b/Sources/Nuke/Internal/CompatibilityLock.swift
+new file mode 100644
+index 00000000..7a5fbfeb
+--- /dev/null
++++ b/Sources/Nuke/Internal/CompatibilityLock.swift
+@@ -0,0 +1,77 @@
++import Foundation
++import os.lock
++
++/// Uses Nuke 13's mutex on older systems and the native lock on newer systems.
++final class CompatibilityLock<State>: @unchecked Sendable {
++  private let modern: Any?
++  private let legacy: Mutex<State>?
++
++  init(initialState: State) where State: Sendable {
++    if #available(iOS 16, macOS 13, tvOS 16, watchOS 9, *) {
++      modern = OSAllocatedUnfairLock(initialState: initialState)
++      legacy = nil
++    } else {
++      modern = nil
++      legacy = Mutex(value: initialState)
++    }
++  }
++
++  init(uncheckedState: State) {
++    if #available(iOS 16, macOS 13, tvOS 16, watchOS 9, *) {
++      modern = OSAllocatedUnfairLock(uncheckedState: uncheckedState)
++      legacy = nil
++    } else {
++      modern = nil
++      legacy = Mutex(value: uncheckedState)
++    }
++  }
++
++  func withLock<Result: Sendable>(_ body: @Sendable (inout State) throws -> Result) rethrows -> Result
++    where State: Sendable {
++    if let legacy {
++      return try legacy.withLock(body)
++    }
++    if #available(iOS 16, macOS 13, tvOS 16, watchOS 9, *), let lock = modern as? OSAllocatedUnfairLock<State> {
++      return try lock.withLock(body)
++    }
++    preconditionFailure("Lock storage is unavailable")
++  }
++
++  func withLockUnchecked<Result>(_ body: (inout State) throws -> Result) rethrows -> Result {
++    if let legacy {
++      return try legacy.withLock(body)
++    }
++    if #available(iOS 16, macOS 13, tvOS 16, watchOS 9, *), let lock = modern as? OSAllocatedUnfairLock<State> {
++      return try lock.withLockUnchecked(body)
++    }
++    preconditionFailure("Lock storage is unavailable")
++  }
++}
++
++extension CompatibilityLock where State == Void {
++  convenience init() {
++    self.init(initialState: ())
++  }
++
++  func lock() {
++    if let legacy {
++      legacy.acquire()
++    } else if #available(iOS 16, macOS 13, tvOS 16, watchOS 9, *),
++      let lock = modern as? OSAllocatedUnfairLock<Void> {
++      lock.lock()
++    } else {
++      preconditionFailure("Lock storage is unavailable")
++    }
++  }
++
++  func unlock() {
++    if let legacy {
++      legacy.release()
++    } else if #available(iOS 16, macOS 13, tvOS 16, watchOS 9, *),
++      let lock = modern as? OSAllocatedUnfairLock<Void> {
++      lock.unlock()
++    } else {
++      preconditionFailure("Lock storage is unavailable")
++    }
++  }
++}
+diff --git a/Sources/Nuke/Internal/Mutex.swift b/Sources/Nuke/Internal/Mutex.swift
+new file mode 100644
+index 00000000..65cf562a
+--- /dev/null
++++ b/Sources/Nuke/Internal/Mutex.swift
+@@ -0,0 +1,36 @@
++// The MIT License (MIT)
++//
++// Copyright (c) 2015-2026 Alexander Grebenyuk (github.com/kean).
++
++import Foundation
++import os.lock
++
++final class Mutex<Value>: @unchecked Sendable {
++  private var value: Value
++  private let lock: os_unfair_lock_t
++
++  init(value: Value) {
++    self.value = value
++    self.lock = .allocate(capacity: 1)
++    self.lock.initialize(to: os_unfair_lock())
++  }
++
++  deinit {
++    lock.deinitialize(count: 1)
++    lock.deallocate()
++  }
++
++  func withLock<Result>(_ body: (inout Value) throws -> Result) rethrows -> Result {
++    os_unfair_lock_lock(lock)
++    defer { os_unfair_lock_unlock(lock) }
++    return try body(&value)
++  }
++
++  func acquire() {
++    os_unfair_lock_lock(lock)
++  }
++
++  func release() {
++    os_unfair_lock_unlock(lock)
++  }
++}
+diff --git a/Tests/NukeTests/CompatibilityLockTests.swift b/Tests/NukeTests/CompatibilityLockTests.swift
+new file mode 100644
+index 00000000..855d205d
+--- /dev/null
++++ b/Tests/NukeTests/CompatibilityLockTests.swift
+@@ -0,0 +1,24 @@
++import Dispatch
++import Testing
++@testable import Nuke
++
++@Suite(.timeLimit(.minutes(5)))
++struct CompatibilityLockTests {
++  @Test func legacyMutexProtectsConcurrentUpdates() {
++    let mutex = Mutex(value: 0)
++    DispatchQueue.concurrentPerform(iterations: 10_000) { _ in
++      mutex.withLock { $0 += 1 }
++    }
++    let result = mutex.withLock { $0 }
++    #expect(result == 10_000)
++  }
++
++  @Test func compatibilityLockProtectsConcurrentUpdates() {
++    let lock = CompatibilityLock(initialState: 0)
++    DispatchQueue.concurrentPerform(iterations: 10_000) { _ in
++      lock.withLock { $0 += 1 }
++    }
++    let result = lock.withLock { $0 }
++    #expect(result == 10_000)
++  }
++}
